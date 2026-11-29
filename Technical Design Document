@@ -1,0 +1,1111 @@
+The Technical Design Document (TDD) below builds directly on the approved SRD and incorporates your decision to support multiple PostgreSQL connection profiles.
+
+The design keeps the agent simple to operate: it runs on the AlmaLinux PostgreSQL server, supports multiple database targets, and executes each CLI invocation against one explicitly selected target. Ollama remains on the separate AI server, accessed directly through its API.
+
+The key implementation decision is to separate the database operations from the AI functionality. This allows the agent to deliver reliable DBA health checks even when the AI server is unavailable.
+
+# Technical Design Document (TDD)
+
+## PostgreSQL Health Check CLI Agent with AI-Assisted Diagnostics
+
+| Document attribute  | Value                                                   |
+| ------------------- | ------------------------------------------------------- |
+| Document version    | 1.0                                                     |
+| Status              | Initial technical design                                |
+| Related document    | PostgreSQL Health Check CLI Agent – SRD v0.2            |
+| Application         | Python CLI Agent                                        |
+| Database platform   | PostgreSQL                                              |
+| Operating system    | AlmaLinux 9/10                                          |
+| AI inference        | Ollama Llama 3.1                                        |
+| AI connectivity     | Direct Ollama API                                       |
+| Deployment          | PostgreSQL server                                       |
+| Target architecture | Multiple connection profiles, one target per invocation |
+
+---
+
+# 1. Introduction
+
+## 1.1 Purpose
+
+This document defines the technical architecture, application modules, database interactions, SQL execution controls, AI integration, configuration, and testing strategy for the PostgreSQL Health Check CLI Agent.
+
+The application will be developed in Python and deployed on the AlmaLinux server hosting PostgreSQL.
+
+The agent will connect to one selected PostgreSQL instance per CLI invocation. Multiple connection profiles will be maintained so that the same agent can be used against different PostgreSQL instances without changing the application code.
+
+The agent will support two operating modes:
+
+- Database operations mode: database discovery, health checks, and approved SQL execution.
+- AI-assisted mode: natural-language SQL generation and diagnostic explanations using Ollama.
+
+## 1.2 Design objectives
+
+The implementation shall:
+
+1. Provide a modular, maintainable Python application.
+2. Minimize database overhead during health checks.
+3. Use PostgreSQL catalogs and statistics views wherever possible.
+4. Enforce read-only database access.
+5. Require explicit approval for AI-generated SQL.
+6. Support multiple PostgreSQL connection profiles.
+7. Allow normal database operations when Ollama is unavailable.
+8. Produce consistent CLI and JSON results.
+9. Provide sufficient logging for troubleshooting without exposing credentials.
+
+---
+
+# 2. System architecture
+
+## 2.1 Logical architecture
+
+```
+                 DBA / Database Engineer
+                            |
+                            v
+                    Python CLI Agent
+                     AlmaLinux Server
+                            |
+              +-------------+-------------+
+              |                           |
+              v                           v
+       PostgreSQL Module              AI Module
+              |                           |
+              v                           v
+       Local PostgreSQL            Remote Ollama API
+       Selected Profile              Llama 3.1
+              |                           |
+              v                           v
+       Catalogs / Views             AI Response
+       Approved SQL                      |
+              |                           |
+              +-------------+-------------+
+                            |
+                            v
+                   Result Processing
+                            |
+               +------------+------------+
+               |                         |
+               v                         v
+           CLI Output                JSON / CSV
+```
+
+## 2.2 Component architecture
+
+| Component                     | Responsibility                                                        |
+| ----------------------------- | --------------------------------------------------------------------- |
+| CLI Controller                | Parses commands and arguments.                                        |
+| Profile Manager               | Loads and validates connection profiles.                              |
+| PostgreSQL Connection Manager | Creates and manages database connections.                             |
+| Inventory Service             | Retrieves PostgreSQL version, databases, schemas, tables, and counts. |
+| Health Check Engine           | Executes diagnostic checks and evaluates thresholds.                  |
+| SQL Validation Engine         | Validates SQL statements before execution.                            |
+| Query Execution Engine        | Executes approved read-only SQL.                                      |
+| Ollama Client                 | Communicates with the remote AI model.                                |
+| AI Orchestrator               | Generates SQL proposals and diagnostic explanations.                  |
+| Approval Controller           | Obtains explicit user approval before execution.                      |
+| Report Generator              | Formats output as terminal text, JSON, or CSV.                        |
+| Logging Service               | Records operational events and errors.                                |
+
+## 2.3 Deployment architecture
+
+The Python agent will be installed on the PostgreSQL server.
+
+The application will not be installed as a PostgreSQL extension and will not require changes to PostgreSQL's internal data directory.
+
+The agent will connect through PostgreSQL's normal client interface using a dedicated database role.
+
+The AI model will remain on a separate server, accessed through the Ollama HTTP API.
+
+### Network communication
+
+| Source          | Destination               | Purpose                              |
+| --------------- | ------------------------- | ------------------------------------ |
+| Python agent    | Local PostgreSQL instance | Database discovery and health checks |
+| Python agent    | Remote Ollama server      | AI-assisted operations               |
+| DBA workstation | AlmaLinux server          | SSH or terminal access               |
+
+The local PostgreSQL connection should use a Unix-domain socket by default, subject to the configured authentication method.
+
+The Ollama API endpoint shall be configurable and must be reachable from the AlmaLinux server.
+
+---
+
+# 3. Technology stack
+
+The following stack is proposed for implementation.
+
+| Technology     | Purpose                               |
+| -------------- | ------------------------------------- |
+| Python 3.11+   | Application language                  |
+| Typer          | CLI framework                         |
+| Psycopg 3      | PostgreSQL connectivity               |
+| SQLGlot        | SQL parsing and validation            |
+| HTTPX          | HTTP client for Ollama                |
+| Pydantic       | Configuration and response validation |
+| PyYAML         | YAML configuration                    |
+| Rich           | Terminal output                       |
+| Pytest         | Unit and integration testing          |
+| Python logging | Application logging                   |
+
+All dependencies shall be pinned to tested versions in the project's dependency lock file.
+
+The initial implementation shall avoid unnecessary frameworks and external dependencies.
+
+---
+
+# 4. Python project structure
+
+The application shall follow a modular package structure.
+
+```
+pgagent/
+├── pyproject.toml
+├── README.md
+├── requirements.lock
+├── config/
+│   └── profiles.yaml
+├── src/
+│   └── pgagent/
+│       ├── __init__.py
+│       ├── main.py
+│       ├── cli/
+│       │   ├── __init__.py
+│       │   ├── commands.py
+│       │   └── options.py
+│       ├── config/
+│       │   ├── loader.py
+│       │   ├── models.py
+│       │   └── secrets.py
+│       ├── database/
+│       │   ├── connection.py
+│       │   ├── inventory.py
+│       │   ├── queries.py
+│       │   └── permissions.py
+│       ├── health/
+│       │   ├── engine.py
+│       │   ├── checks.py
+│       │   ├── thresholds.py
+│       │   └── models.py
+│       ├── query/
+│       │   ├── validator.py
+│       │   ├── executor.py
+│       │   └── approval.py
+│       ├── ai/
+│       │   ├── ollama_client.py
+│       │   ├── prompts.py
+│       │   └── orchestrator.py
+│       ├── reporting/
+│       │   ├── terminal.py
+│       │   ├── json_report.py
+│       │   └── csv_report.py
+│       └── logging_config.py
+└── tests/
+    ├── unit/
+    ├── integration/
+    └── security/
+```
+
+## 4.1 Module responsibilities
+
+### CLI Controller
+
+Responsible for:
+
+- Reading command-line arguments.
+- Selecting the target profile.
+- Validating required arguments.
+- Invoking the appropriate service.
+- Returning the correct exit code.
+
+The CLI controller shall not contain database queries or AI prompt logic.
+
+### Profile Manager
+
+Responsible for:
+
+- Loading connection profiles.
+- Validating profile settings.
+- Resolving the selected profile.
+- Loading secrets from approved sources.
+- Preventing credentials from being displayed.
+
+### PostgreSQL Connection Manager
+
+Responsible for:
+
+- Establishing database connections.
+- Applying connection and statement timeouts.
+- Setting the read-only transaction policy.
+- Closing connections safely.
+- Handling connection failures.
+
+### Health Check Engine
+
+Responsible for:
+
+- Executing health-check definitions.
+- Collecting database metrics.
+- Evaluating configured thresholds.
+- Producing standardized health-check results.
+
+### SQL Validation Engine
+
+Responsible for:
+
+- Parsing SQL.
+- Rejecting multiple statements.
+- Rejecting prohibited operations.
+- Applying function and object restrictions.
+- Passing validated SQL to the query executor.
+
+### AI Orchestrator
+
+Responsible for:
+
+- Preparing AI prompts.
+- Calling Ollama.
+- Validating the AI response format.
+- Passing proposed SQL through the SQL validation engine.
+- Requesting user approval.
+- Returning diagnostic explanations.
+
+---
+
+# 5. Multiple connection profiles
+
+## 5.1 Design
+
+The agent shall support multiple named PostgreSQL connection profiles.
+
+Each profile represents a single PostgreSQL instance or cluster endpoint.
+
+The user shall select one profile for every database operation.
+
+A CLI invocation shall never silently switch between profiles.
+
+If the user does not specify a profile, the agent shall use the configured default profile, if one exists. Otherwise, it shall return a clear error.
+
+## 5.2 Profile configuration
+
+The following configuration is an example of the proposed YAML structure.
+
+```
+default_profile: local_pg
+
+profiles:
+  local_pg:
+    host: /var/run/postgresql
+    port: 5432
+    database: postgres
+    username: pgagent_reader
+    password_env: PGAGENT_LOCAL_PASSWORD
+    sslmode: disable
+    connect_timeout: 5
+
+  staging_pg:
+    host: 192.168.10.25
+    port: 5432
+    database: postgres
+    username: pgagent_reader
+    password_env: PGAGENT_STAGING_PASSWORD
+    sslmode: verify-full
+    connect_timeout: 5
+
+ollama:
+  base_url: http://192.168.10.50:11434
+  model: llama3.1
+  connect_timeout: 5
+  read_timeout: 120
+
+query:
+  statement_timeout_ms: 10000
+  max_rows: 1000
+  max_exact_count_timeout_ms: 30000
+
+logging:
+  level: INFO
+  directory: /var/log/pgagent
+```
+
+The IP addresses and paths above are illustrative. They shall be replaced with actual environment values.
+
+## 5.3 Profile security
+
+The profile file shall not contain plaintext passwords.
+
+Passwords shall be retrieved from environment variables or another approved secret source.
+
+The application shall not print the full connection configuration.
+
+Profile selection shall be explicit in automated jobs.
+
+## 5.4 Example CLI usage
+
+```
+# Use the default profile
+pgagent version
+
+# Select a specific profile
+pgagent version --profile local_pg
+
+# Select another PostgreSQL target
+pgagent health --profile staging_pg
+
+# List databases on a selected target
+pgagent databases --profile local_pg
+```
+
+The agent shall create a new database connection for the selected target and shall not reuse a connection from another profile.
+
+---
+
+# 6. PostgreSQL connection design
+
+## 6.1 Connection lifecycle
+
+Every CLI invocation shall follow this sequence:
+
+1. Parse command-line arguments.
+2. Resolve the selected profile.
+3. Validate configuration.
+4. Retrieve the required secret.
+5. Establish the PostgreSQL connection.
+6. Verify the connection identity.
+7. Execute the requested operation.
+8. Close the connection.
+9. Return the result and exit code.
+
+## 6.2 Connection implementation
+
+The application shall use Psycopg 3.
+
+A connection factory shall be implemented in `database/connection.py`.
+
+The connection factory shall apply:
+
+- Connection timeout.
+- Application name.
+- Read-only transaction mode.
+- Statement timeout.
+- Idle-in-transaction timeout.
+
+The application name shall be identifiable in PostgreSQL monitoring views.
+
+Proposed application name:
+
+`pgagent`
+
+## 6.3 Connection verification
+
+After connecting, the agent shall retrieve:
+
+```
+SELECT
+    current_database(),
+    current_user,
+    inet_server_addr(),
+    inet_server_port(),
+    version();
+```
+
+The result shall be used to verify that the connection is established against the expected target.
+
+For a Unix-domain socket connection, `inet_server_addr()` may return NULL. This shall not be treated as a connection failure.
+
+The agent shall display the selected profile and actual database target in the operation summary.
+
+---
+
+# 7. Database inventory design
+
+## 7.1 Version discovery
+
+The agent shall retrieve the server version using:
+
+```
+SELECT
+    current_setting('server_version') AS server_version,
+    current_setting('server_version_num') AS server_version_num;
+```
+
+The application shall parse the version number into major and minor components.
+
+Version parsing shall support PostgreSQL version numbering conventions.
+
+## 7.2 Database discovery
+
+The database inventory service shall query `pg_database`.
+
+Proposed query:
+
+```
+SELECT
+    datname AS database_name,
+    pg_get_userbyid(datdba) AS owner,
+    pg_encoding_to_char(encoding) AS encoding,
+    datcollate AS collation,
+    datctype AS character_classification,
+    datistemplate AS is_template,
+    datallowconn AS allow_connections,
+    pg_database_size(datname) AS database_size_bytes
+FROM pg_database
+ORDER BY datname;
+```
+
+The agent shall report the total number of databases visible to the connected role.
+
+The application shall distinguish between databases that allow connections and databases that are templates.
+
+Database size retrieval may require additional permissions depending on PostgreSQL version and role configuration.
+
+## 7.3 Schema discovery
+
+The agent shall query `information_schema.schemata` or PostgreSQL catalogs.
+
+Application schemas shall be listed by default.
+
+The following schemas shall be excluded from the normal report:
+
+- `pg_catalog`
+- `information_schema`
+- `pg_toast`
+
+The user shall be able to include system schemas using an explicit option.
+
+## 7.4 Table discovery
+
+The inventory service shall use PostgreSQL catalogs and statistics views.
+
+The report shall include:
+
+- Schema name.
+- Table name.
+- Relation type.
+- Estimated row count.
+- Total relation size.
+- Index size.
+- Last ANALYZE timestamp.
+- Last VACUUM timestamp.
+
+The implementation shall account for partitioned tables and avoid counting parent and child relations twice.
+
+---
+
+# 8. Record-count implementation
+
+## 8.1 Estimated counts
+
+Estimated counts shall be retrieved from `pg_class.reltuples`.
+
+A simplified example:
+
+```
+SELECT
+    schemaname,
+    relname AS table_name,
+    n_live_tup AS estimated_rows,
+    n_dead_tup AS estimated_dead_rows,
+    last_analyze,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY schemaname, relname;
+```
+
+The agent shall label the returned values as estimates.
+
+It shall not treat `n_live_tup` as an exact count.
+
+## 8.2 Exact counts
+
+The query executor shall execute:
+
+```
+SELECT COUNT(*) FROM public.orders;
+```
+
+The exact count shall be requested explicitly.
+
+The query executor shall apply the configured timeout and shall not run exact counts across all tables by default.
+
+For partitioned tables, the application shall ensure that the count is performed against the intended logical table.
+
+## 8.3 Large-table safeguards
+
+The agent shall:
+
+- Require explicit selection of tables for exact counts.
+- Warn users when a table has a large estimated row count.
+- Display the configured timeout before execution.
+- Allow the user to cancel the operation.
+- Report timeout errors clearly.
+
+---
+
+# 9. Health-check engine design
+
+## 9.1 Standard health-check model
+
+Every health check shall return a standardized object.
+
+```
+{
+  "check_name": "connection_usage",
+  "status": "WARNING",
+  "severity": "MEDIUM",
+  "observed_value": 85,
+  "threshold": 80,
+  "unit": "percent",
+  "message": "Connection usage exceeds the configured warning threshold.",
+  "recommended_action": "Review active sessions and connection pooling."
+}
+```
+
+The example illustrates the proposed output format.
+
+## 9.2 Status values
+
+| Status   | Meaning                                                                |
+| -------- | ---------------------------------------------------------------------- |
+| PASS     | The observed condition is within the configured threshold.             |
+| WARNING  | The condition requires investigation.                                  |
+| CRITICAL | The condition exceeds the configured critical threshold.               |
+| UNKNOWN  | The check could not be completed or the required data was unavailable. |
+
+## 9.3 Initial health checks
+
+### Check 1: Connection usage
+
+The agent shall retrieve:
+
+- Current connection count.
+- Maximum configured connections.
+- Connection utilization percentage.
+
+The agent shall evaluate utilization against configurable thresholds.
+
+### Check 2: Long-running queries
+
+The agent shall retrieve query activity from `pg_stat_activity`.
+
+The check shall identify queries exceeding the configured duration.
+
+It shall exclude the agent's own session where appropriate.
+
+### Check 3: Blocking sessions
+
+The agent shall use `pg_blocking_pids()` and `pg_stat_activity` to identify blocked sessions.
+
+The report shall include:
+
+- Blocked PID.
+- Blocking PID.
+- Wait event.
+- Query duration.
+- Application name.
+- Database name.
+
+Query text shall be included only when the connected role is authorized to access it.
+
+### Check 4: Idle-in-transaction sessions
+
+The agent shall identify sessions whose state is `idle in transaction` or `idle in transaction (aborted)`.
+
+The check shall evaluate transaction duration against configured thresholds.
+
+### Check 5: Dead tuples
+
+The agent shall retrieve dead-tuple estimates from `pg_stat_user_tables`.
+
+The check shall report tables with a high dead-tuple ratio or significant dead-tuple count.
+
+### Check 6: Table statistics
+
+The agent shall identify tables that may require ANALYZE based on available statistics.
+
+The check shall not automatically execute ANALYZE.
+
+### Check 7: Replication status
+
+Where applicable, the agent shall inspect replication views.
+
+The agent shall identify whether the target is a primary or standby and report available replication information.
+
+If replication is not configured, the check shall return an appropriate status rather than an error.
+
+### Check 8: Database size
+
+The agent shall report database sizes and compare them with configurable thresholds.
+
+### Check 9: Version status
+
+The agent shall report the PostgreSQL version.
+
+Version support status shall be based on a configurable version policy or an explicitly maintained support matrix.
+
+The agent shall not assume that every PostgreSQL version is supported merely because it can connect.
+
+---
+
+# 10. SQL validation and execution design
+
+## 10.1 SQL execution workflow
+
+```
+User submits SQL
+        |
+        v
+SQL parser and validator
+        |
+        v
+Single statement?
+        |
+        v
+Read-only operation?
+        |
+        v
+Function and object policy
+        |
+        v
+User approval, if AI-generated
+        |
+        v
+Read-only PostgreSQL transaction
+        |
+        v
+Execute with timeout and row limit
+        |
+        v
+Display results
+```
+
+## 10.2 SQL validation rules
+
+The validator shall:
+
+1. Parse SQL using a PostgreSQL-compatible SQL parser.
+2. Reject multiple statements.
+3. Reject data modification statements.
+4. Reject DDL statements.
+5. Reject administrative commands.
+6. Reject commands that alter session or transaction behavior.
+7. Reject unapproved function calls.
+8. Reject unsafe access to system objects.
+9. Enforce the configured query policy.
+10. Return a clear validation error.
+
+The validator shall not rely on string matching alone.
+
+## 10.3 Read-only transaction
+
+The query executor shall start a read-only transaction.
+
+Conceptual example:
+
+```
+BEGIN READ ONLY;
+
+SELECT current_database(), current_user;
+
+COMMIT;
+```
+
+The actual implementation shall use Psycopg transaction management.
+
+The application shall not accept user-provided transaction control statements.
+
+## 10.4 Function restrictions
+
+A read-only transaction does not guarantee that every function called by a SELECT statement is safe.
+
+The agent shall maintain a configurable function policy.
+
+The initial policy shall allow required built-in diagnostic functions and reject unapproved function calls.
+
+The policy shall consider functions that may:
+
+- Modify database state.
+- Execute external programs or commands.
+- Access external resources.
+- Invoke administrative operations.
+- Consume excessive resources.
+
+The agent shall not allow arbitrary user-defined functions in the initial release.
+
+## 10.5 Result limits
+
+The query executor shall apply a configurable maximum number of rows.
+
+For example, the initial default may be 1,000 rows.
+
+The agent shall not silently append `LIMIT` to arbitrary SQL because doing so may change query semantics.
+
+Instead, the application shall use a controlled execution strategy and clearly indicate when output is truncated.
+
+The result limit shall apply to data returned to the CLI, not as a guarantee that PostgreSQL will perform only a limited amount of work.
+
+## 10.6 Statement timeout
+
+The query executor shall set a statement timeout before execution.
+
+The timeout shall be configurable per operation type.
+
+For example:
+
+| Operation             | Initial proposed timeout |
+| --------------------- | ------------------------ |
+| Metadata query        | 10 seconds               |
+| Standard health check | 10 seconds               |
+| User SQL              | 10 seconds               |
+| Exact record count    | 30 seconds               |
+
+These values shall be configurable and validated against the operational environment.
+
+---
+
+# 11. AI integration design
+
+## 11.1 Ollama API
+
+The Ollama client shall communicate directly with the remote Ollama server.
+
+The initial implementation shall use the Ollama chat API.
+
+Proposed endpoint:
+
+`POST /api/chat`
+
+The agent shall use a configurable base URL and model identifier.
+
+The implementation shall not depend on Open WebUI.
+
+## 11.2 AI-generated SQL workflow
+
+1. User submits a natural-language request.
+2. Agent identifies the selected database profile.
+3. Agent retrieves the minimum required schema metadata.
+4. Agent constructs the AI prompt.
+5. Agent sends the request to Ollama.
+6. Ollama returns a proposed SQL statement.
+7. Agent validates the SQL.
+8. Agent displays the SQL and target database.
+9. User explicitly approves or rejects execution.
+10. Approved SQL is executed using the read-only query executor.
+11. Results are displayed to the user.
+
+## 11.3 Approval requirements
+
+Approval shall be mandatory for every AI-generated SQL statement.
+
+The CLI shall display:
+
+- Selected connection profile.
+- Database name.
+- Proposed SQL.
+- Statement timeout.
+- Maximum result limit.
+
+The user shall explicitly confirm execution.
+
+If the user rejects the statement, the agent shall not execute it.
+
+If the statement is modified after approval, the approval shall be invalidated and requested again.
+
+## 11.4 AI prompt design
+
+The system prompt shall instruct the model to:
+
+- Generate PostgreSQL-compatible SQL.
+- Generate one read-only SQL statement.
+- Avoid write operations.
+- Avoid administrative commands.
+- Use the supplied schema metadata.
+- Avoid inventing table or column names.
+- Return SQL in a structured response.
+- Explain assumptions where required.
+
+The prompt shall not contain database passwords, API tokens, or unrelated application data.
+
+## 11.5 AI response validation
+
+The AI response shall be treated as untrusted input.
+
+The agent shall:
+
+- Validate the response format.
+- Extract the proposed SQL.
+- Parse the SQL.
+- Apply the SQL policy.
+- Reject invalid or prohibited statements.
+- Display the proposed SQL before execution.
+
+The agent shall never execute SQL merely because the model returned it.
+
+## 11.6 AI failure handling
+
+If the Ollama server is unavailable:
+
+- Database connectivity shall continue to work.
+- Health checks shall continue to work.
+- Manual SQL execution shall continue to work.
+- AI commands shall return a clear error.
+- The agent shall not retry indefinitely.
+
+---
+
+# 12. Configuration and secrets
+
+## 12.1 Configuration loading
+
+Configuration shall be loaded from a YAML or TOML file.
+
+The application shall validate all configuration values before use.
+
+The following values shall be configurable:
+
+- Connection profiles.
+- Default profile.
+- PostgreSQL connection settings.
+- Ollama endpoint and model.
+- Query timeouts.
+- Result limits.
+- Health-check thresholds.
+- Logging configuration.
+
+## 12.2 Secret handling
+
+The initial implementation shall support environment variables for passwords and API tokens.
+
+The agent shall not:
+
+- Store credentials in source code.
+- Print credentials in terminal output.
+- Include credentials in JSON reports.
+- Log authentication tokens.
+- Include credentials in AI prompts.
+
+## 12.3 Configuration precedence
+
+The following precedence is proposed:
+
+1. Explicit CLI arguments.
+2. Environment variables.
+3. Configuration file.
+4. Application defaults.
+
+A higher-priority source shall override a lower-priority source only for the setting being configured.
+
+---
+
+# 13. Reporting and exit codes
+
+## 13.1 Terminal output
+
+The terminal output shall provide:
+
+- Target profile.
+- PostgreSQL instance information.
+- Operation name.
+- Result summary.
+- Health-check status.
+- Warnings and errors.
+- Execution duration.
+
+## 13.2 JSON output
+
+The JSON report shall contain:
+
+- Agent version.
+- Timestamp.
+- Target profile.
+- Database name.
+- PostgreSQL version.
+- Check results.
+- Query metadata.
+- Execution duration.
+- Errors, where applicable.
+
+## 13.3 Exit codes
+
+| Exit code | Meaning                                        |
+| --------- | ---------------------------------------------- |
+| 0         | Operation completed successfully.              |
+| 1         | General application error.                     |
+| 2         | Invalid CLI arguments or configuration.        |
+| 3         | PostgreSQL connection failure.                 |
+| 4         | SQL validation failure.                        |
+| 5         | Query execution failure.                       |
+| 6         | AI service failure.                            |
+| 7         | Health check completed with critical findings. |
+
+The implementation shall document the exit-code behavior and maintain consistency across commands.
+
+---
+
+# 14. Testing strategy
+
+## 14.1 Unit testing
+
+The following components shall be unit tested:
+
+- Configuration loader.
+- Profile selection.
+- SQL validator.
+- Query result formatter.
+- Health-check threshold evaluation.
+- AI response parser.
+- Report generation.
+- Exit-code mapping.
+
+## 14.2 Integration testing
+
+Integration tests shall validate:
+
+- Connection to PostgreSQL.
+- Version discovery.
+- Database discovery.
+- Schema and table discovery.
+- Estimated and exact counts.
+- Health-check queries.
+- Read-only SQL execution.
+- Ollama API connectivity.
+- AI-generated SQL approval workflow.
+
+## 14.3 Security testing
+
+Security tests shall verify that:
+
+- Write statements are rejected.
+- Multiple statements are rejected.
+- Unapproved functions are rejected.
+- AI-generated SQL cannot bypass validation.
+- SQL is not executed without approval.
+- Credentials do not appear in logs.
+- The agent cannot modify database objects.
+- The agent cannot execute administrative commands.
+- A rejected query is never executed.
+
+## 14.4 Performance testing
+
+Performance tests shall verify:
+
+- Metadata discovery overhead.
+- Health-check execution duration.
+- Exact-count behavior on large tables.
+- Query timeout enforcement.
+- Result-set limits.
+- Behavior during high database load.
+- Behavior when Ollama is unavailable.
+
+---
+
+# 15. Installation and operational deployment
+
+## 15.1 Installation
+
+The application shall be installed in a dedicated Python virtual environment.
+
+The installation process shall:
+
+1. Install required operating-system dependencies.
+2. Create a dedicated OS user.
+3. Create the application directory.
+4. Create the Python virtual environment.
+5. Install the application dependencies.
+6. Create the configuration directory.
+7. Configure the PostgreSQL connection profile.
+8. Configure Ollama connectivity.
+9. Validate PostgreSQL connectivity.
+10. Validate Ollama connectivity.
+
+## 15.2 Operating-system user
+
+The agent shall run under a dedicated Linux user, for example:
+
+`pgagent`
+
+The user shall not require root privileges for normal operation.
+
+The user shall have access only to:
+
+- The application directory.
+- The configuration file.
+- The required log directory.
+- The necessary environment variables or secrets.
+
+## 15.3 Logging
+
+The agent shall log operational events to a configurable log location.
+
+The initial default may be:
+
+`/var/log/pgagent/pgagent.log`
+
+The log directory shall be writable only by the agent user and authorized administrators.
+
+The application shall not log full query results by default.
+
+---
+
+# 16. Implementation sequence
+
+The implementation shall be delivered in the following order.
+
+| Phase | Deliverable                                    |
+| ----- | ---------------------------------------------- |
+| 1     | Python project structure and CLI framework     |
+| 2     | Configuration and multiple connection profiles |
+| 3     | PostgreSQL connection manager                  |
+| 4     | Version and database discovery                 |
+| 5     | Schema and table inventory                     |
+| 6     | Estimated and exact record counts              |
+| 7     | Health-check engine                            |
+| 8     | SQL validation and read-only execution         |
+| 9     | Ollama API integration                         |
+| 10    | AI approval workflow                           |
+| 11    | JSON and CSV reporting                         |
+| 12    | Security, integration, and performance testing |
+
+The first working release shall prioritize database connectivity, discovery, and health checks.
+
+AI integration shall be implemented after the database operations are stable.
+
+---
+
+# 17. Technical design decisions
+
+The following decisions are fixed for the initial implementation.
+
+| Decision            | Approved design                                               |
+| ------------------- | ------------------------------------------------------------- |
+| Deployment          | Python agent on the PostgreSQL AlmaLinux server               |
+| Database access     | Local PostgreSQL connection by default                        |
+| Connection profiles | Multiple profiles supported                                   |
+| Invocation scope    | One selected PostgreSQL target per CLI invocation             |
+| AI endpoint         | Direct Ollama API                                             |
+| AI model            | Llama 3.1                                                     |
+| AI execution        | User approval required before SQL execution                   |
+| SQL permissions     | Read-only                                                     |
+| Record counts       | Estimated by default; exact counts on demand                  |
+| Reporting           | CLI and JSON initially; CSV supported                         |
+| AI availability     | Optional; normal database operations must continue without AI |
+
+---
+
+# 18. Next deliverable
+
+The next deliverable shall be the Python implementation package.
+
+The implementation shall begin with the following modules:
+
+1. Configuration and connection profiles.
+2. PostgreSQL connection manager.
+3. Version and database discovery.
+4. Schema and table discovery.
+5. Estimated and exact record counts.
+6. Initial CLI commands.
+
+Once these modules are working, the health-check engine and AI integration can be added without changing the core connection architecture.
+
+
+
+The TDD is now aligned with the approved SRD and the confirmed deployment decisions. The next step is to build the Python CLI skeleton and implement the connection-profile manager and PostgreSQL connectivity first.
