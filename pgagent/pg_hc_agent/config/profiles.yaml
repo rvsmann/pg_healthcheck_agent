@@ -1,0 +1,62 @@
+# pgagent configuration. No plaintext passwords here: use password_env.
+# IP addresses and paths are illustrative; replace with real values.
+default_profile: local_pg
+
+profiles:
+  local_pg:
+    host: /var/run/postgresql      # Unix-domain socket (peer/trust/md5 per pg_hba.conf)
+    port: 5432
+    database: postgres
+    username: pgagent_reader
+    # password_env: PGAGENT_LOCAL_PASSWORD   # omit for peer authentication
+    sslmode: disable
+    connect_timeout: 5
+
+  staging_pg:
+    host: 192.168.10.25
+    port: 5432
+    database: postgres
+    username: pgagent_reader
+    password_env: PGAGENT_STAGING_PASSWORD
+    sslmode: verify-full
+    connect_timeout: 5
+
+ollama:
+  base_url: http://192.168.10.50:11434
+  model: llama3.1
+  connect_timeout: 5
+  read_timeout: 120
+  # token_env: OLLAMA_API_TOKEN   # only if Ollama sits behind an auth proxy
+
+query:
+  statement_timeout_ms: 10000
+  max_rows: 1000
+  max_exact_count_timeout_ms: 30000
+  idle_in_transaction_timeout_ms: 30000
+  large_table_warning_rows: 10000000
+  # extra_allowed_functions: []   # extend the function allow-list for manual SQL
+
+health:
+  connection_warning_pct: 80
+  connection_critical_pct: 90
+  long_query_warning_s: 300
+  long_query_critical_s: 1800
+  blocked_warning_s: 30
+  blocked_critical_s: 300
+  idle_in_tx_warning_s: 300
+  idle_in_tx_critical_s: 1800
+  dead_tuple_min_count: 10000
+  dead_tuple_warning_pct: 20
+  dead_tuple_critical_pct: 50
+  stale_stats_min_modifications: 1000
+  stale_stats_ratio: 0.2
+  replication_lag_warning_s: 60
+  replication_lag_critical_s: 300
+  database_size_warning_gb: 500
+  database_size_critical_gb: 1000
+  # Maintain against https://www.postgresql.org/support/versioning/
+  supported_major_versions: [15, 16, 17, 18]
+
+logging:
+  level: INFO
+  directory: /var/log/pgagent
