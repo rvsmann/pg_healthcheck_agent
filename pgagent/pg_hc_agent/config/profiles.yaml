@@ -22,7 +22,7 @@ profiles:
     connect_timeout: 5
 
 ollama:
-  base_url: http://192.168.10.50:11434
+  base_url: http://ollamaIP:port
   model: llama3.1
   connect_timeout: 5
   read_timeout: 120
